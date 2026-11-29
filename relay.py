@@ -67,6 +67,10 @@ EVENTS = HERMES / "juggle" / "skill-events.jsonl"
 UPLOADS = HERMES / "juggle" / "uploads"
 # Images Juggle may fetch: Discord attachments, agent output, Juggle uploads.
 MEDIA_ROOTS = [(HERMES / "cache").resolve(), UPLOADS.resolve()]
+# Hermes deletes chat images after 24 hours. Juggle keeps its own copy here (same
+# relative path as under cache/) so older threads still show their pictures.
+ARCHIVE = HERMES / "juggle" / "media"
+ARCHIVE_DAYS = 180
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".gif": "image/gif", ".webp": "image/webp", ".heic": "image/heic"}
 UPLOAD_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/heic": ".heic",
@@ -189,6 +193,109 @@ def media_file(raw):
     if not any(p.is_relative_to(root) for root in MEDIA_ROOTS):
         return None
     return p
+
+
+def _archived(raw):
+    """The archive copy of a cache path, whether or not it exists yet; None if not a cache path."""
+    try:
+        rel = Path(raw).expanduser().resolve().relative_to(MEDIA_ROOTS[0])
+    except Exception:
+        return None
+    if ".." in rel.parts or rel.suffix.lower() not in IMAGE_TYPES:
+        return None
+    return ARCHIVE / rel
+
+
+def archive_media():
+    """Copy every chat image Hermes still holds into ARCHIVE; drop copies past ARCHIVE_DAYS."""
+    import shutil
+    src = HERMES / "cache" / "documents" / "native-inputs"
+    for f in (src.glob("*/*") if src.is_dir() else ()):
+        dest = _archived(f)
+        if dest and f.is_file() and not f.is_symlink() and not dest.exists():
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dest.with_suffix(dest.suffix + ".part")
+                shutil.copyfile(f, tmp)
+                os.replace(tmp, dest)
+            except OSError:
+                pass
+    cutoff = time.time() - ARCHIVE_DAYS * 86400
+    for f in (ARCHIVE.rglob("*") if ARCHIVE.is_dir() else ()):
+        try:
+            if f.is_file() and f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
+
+
+def _archive_loop():
+    while True:
+        try:
+            archive_media()
+        except Exception as e:
+            print("archive:", e, flush=True)
+        time.sleep(900)
+
+
+def start_archiver():
+    """One archiver per process, even across plugin reloads that re-import this file."""
+    if not any(t.name == "juggle-media-archive" and t.is_alive() for t in threading.enumerate()):
+        threading.Thread(target=_archive_loop, name="juggle-media-archive", daemon=True).start()
+
+
+def media_from_discord(raw):
+    """Last resort for an image Hermes already deleted: find the Discord message that
+    carried it (from the transcript) and fetch the same attachment. Saved to ARCHIVE."""
+    import sqlite3
+    dest = _archived(raw)
+    if not dest or not re.fullmatch(r"[A-Za-z0-9_./-]+", raw):
+        return None
+    try:
+        db = sqlite3.connect(f"file:{HERMES / 'state.db'}?mode=ro", uri=True, timeout=5)
+        row = db.execute("""SELECT m.content, s.session_key, m.platform_message_id, m.timestamp
+            FROM messages m JOIN sessions s ON s.id = m.session_id
+            WHERE m.role = 'user' AND instr(m.content, ?) > 0 ORDER BY m.id LIMIT 1""", (raw,)).fetchone()
+        db.close()
+    except Exception:
+        return None
+    if not row:
+        return None
+    content, key, pmid, ts = row
+    mid = re.search(r"Triggering message id: `(\d+)`", content or "")
+    mid = mid.group(1) if mid else (str(pmid) if pmid and str(pmid).isdigit() else None)
+    channel = discord_channel_id(key)
+    if not channel:
+        return None
+    paths = [p.strip() for p in re.findall(r"image_url: ([^\n\]]+?) ~\]", content)]
+    try:
+        index = paths.index(raw)
+        if mid:
+            msg = discord("GET", f"/channels/{channel}/messages/{mid}")
+        else:
+            # No stored id: take the latest image post at or before the time Hermes saw it.
+            snow = (int((ts + 2) * 1000) - 1420070400000) << 22
+            near = discord("GET", f"/channels/{channel}/messages?before={snow}&limit=20") or []
+            near = [x for x in near if not (x.get("author") or {}).get("bot")
+                    and sum((a.get("content_type") or "").startswith("image/") for a in x.get("attachments") or []) == len(paths)]
+            if not near:
+                return None
+            msg = near[0]
+        pics = [a for a in msg.get("attachments") or []
+                if (a.get("content_type") or "").startswith("image/")]
+        url = pics[index]["url"] if index < len(pics) else None
+        if not url or not url.startswith("https://cdn.discordapp.com/"):
+            return None
+        req = urllib.request.Request(url, headers={"User-Agent": "DiscordBot (juggle, 1)"})  # CDN 403s urllib's default
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = r.read(MAX_UPLOAD + 1)
+        if not data or len(data) > MAX_UPLOAD:
+            return None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        return dest
+    except Exception:
+        return None
 
 
 def compose(text, images):
@@ -394,13 +501,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path, qs = self.path_parts()
+        start_archiver()  # plugin reloads swap this class in without re-running __init__
         if path == "/health":
             return self.reply(200, b'{"ok":true}')
         if not self.authed():
             return
         if path == "/api/media":
             from urllib.parse import parse_qs
-            f = media_file((parse_qs(qs.lstrip("?")).get("path") or [""])[0])
+            raw = (parse_qs(qs.lstrip("?")).get("path") or [""])[0]
+            f = media_file(raw)
+            if not f:
+                a = _archived(raw)
+                f = a if a and a.is_file() else media_from_discord(raw)
             if not f:
                 return self.reply(404, b'{"error":"not allowed"}')
             data = f.read_bytes()
@@ -734,4 +846,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    start_archiver()
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

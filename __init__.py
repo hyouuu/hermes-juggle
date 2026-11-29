@@ -62,6 +62,7 @@ def _hot_swap_relay():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     sys.modules.pop("juggle_e2e", None)
+    mod.start_archiver()
     n = 0
     for o in gc.get_objects():
         if isinstance(o, socketserver.BaseServer) and getattr(o, "server_address", None) == RELAY:
@@ -76,6 +77,7 @@ def _relay_loop():
     spec = importlib.util.spec_from_file_location("juggle_relay", RELAY_SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    mod.start_archiver()
     while True:
         try:
             server = ThreadingHTTPServer(RELAY, mod.Handler)
