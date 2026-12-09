@@ -162,6 +162,23 @@ def patch_sessions_active(body):
         return body
 
 
+def _flatten_content(content):
+    """Flatten OpenAI/multimodal content block arrays into plain text, dropping
+    inline base64 image payloads so /messages stays small and string-typed."""
+    if not isinstance(content, list):
+        return content
+    parts = []
+    for item in content:
+        if isinstance(item, str):
+            if item.strip():
+                parts.append(item)
+        elif isinstance(item, dict) and item.get("type") == "text":
+            text = item.get("text")
+            if isinstance(text, str) and text.strip():
+                parts.append(text)
+    return "\n\n".join(parts) if parts else None
+
+
 def slim_messages(body):
     try:
         data = json.loads(body)
@@ -170,6 +187,12 @@ def slim_messages(body):
             r = {k: m.get(k) for k in MESSAGE_FIELDS if m.get(k) is not None}
             if r.get("role") == "tool":
                 r.pop("content", None)
+            elif isinstance(r.get("content"), list):
+                flat = _flatten_content(r["content"])
+                if flat is None:
+                    r.pop("content", None)
+                else:
+                    r["content"] = flat
             rows.append(r)
         data["messages"] = rows
         return json.dumps(data).encode()
