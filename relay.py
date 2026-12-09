@@ -111,6 +111,57 @@ MESSAGE_FIELDS = ("id", "role", "content", "display_kind", "tool_name", "timesta
                   "reasoning", "reasoning_content")
 
 
+def _live_running_keys():
+    """Session keys currently executing an agent turn in the live gateway.
+    Returns None if the relay is not running inside a live gateway process."""
+    try:
+        from gateway.run import _gateway_runner_ref
+        runner = _gateway_runner_ref()
+        if runner is None:
+            return None
+        keys = set(getattr(runner, "_running_agents", None) or ())
+        try:
+            from gateway.session_authorities import all_authorities
+            from gateway.session_runtime_workers import executing_sessions
+            for authority in all_authorities(runner):
+                for _, live, _ in executing_sessions(authority):
+                    keys.add(live.route)
+        except Exception:
+            pass
+        for adapter in (getattr(runner, "adapters", None) or {}).values():
+            for attr in ("_active_sessions", "_pending_messages"):
+                keys.update(getattr(adapter, attr, None) or ())
+        return keys
+    except Exception:
+        return None
+
+
+def patch_sessions_active(body):
+    """Replace the dashboard's 5-minute last_active window with live gateway
+    turn state so finished threads stop showing as running right away."""
+    running = _live_running_keys()
+    if running is None:
+        return body
+    try:
+        data = json.loads(body)
+        sessions = data.get("sessions")
+        if not isinstance(sessions, list):
+            return body
+        changed = False
+        for s in sessions:
+            key = s.get("session_key")
+            src = s.get("source")
+            if not key or src in ("cron", "cli"):
+                continue
+            live = key in running
+            if s.get("is_active") != live:
+                s["is_active"] = live
+                changed = True
+        return json.dumps(data).encode() if changed else body
+    except Exception:
+        return body
+
+
 def slim_messages(body):
     try:
         data = json.loads(body)
@@ -589,6 +640,8 @@ class Handler(BaseHTTPRequestHandler):
             status, out = forward("GET", path + qs)
             if status == 200 and path.endswith("/messages"):
                 out = slim_messages(out)
+            elif status == 200 and path == "/api/sessions":
+                out = patch_sessions_active(out)
             self.reply(status, out)
         except Exception:
             self.reply(502, b'{"error":"dashboard unreachable"}')
