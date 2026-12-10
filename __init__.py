@@ -32,6 +32,7 @@ HOME = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
 RELAY_SCRIPT = Path(__file__).resolve().parent / "relay.py"
 SECRET_FILE = HOME / "juggle-bridge.secret"
 LOCK_FILE = HOME / "juggle-bridge.lock"
+DASH_REV_FILE = HOME / "juggle-dashboard.rev"
 HUB_URL = os.environ.get("JUGGLE_HUB_URL", "wss://api.lycheeisle.com/juggle-bridge")
 RELAY = ("127.0.0.1", 9340)
 DASH = ("127.0.0.1", 9119)
@@ -98,17 +99,63 @@ def _relay_loop():
 
 # ---- dashboard keeper ------------------------------------------------------
 
+def _hermes_rev():
+    try:
+        r = subprocess.run(["git", "-C", str(HOME / "hermes-agent"), "rev-parse", "HEAD"],
+                           capture_output=True, text=True, timeout=5)
+        return r.stdout.strip() or None if r.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _start_dashboard(rev=None):
+    env = {k: v for k, v in os.environ.items() if k != "_HERMES_GATEWAY"}
+    (HOME / "logs").mkdir(parents=True, exist_ok=True)
+    out = open(HOME / "logs" / "juggle-dashboard.log", "ab")
+    subprocess.Popen([HERMES_BIN, "dashboard", "--no-open"], env=env,
+                     stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                     start_new_session=True, close_fds=True)
+    if rev:
+        try:
+            DASH_REV_FILE.write_text(rev + "\n")
+        except OSError:
+            pass
+
+
+def _restart_stale_dashboard():
+    """The detached dashboard survives gateway restarts, so after `hermes update`
+    it can stay pinned to pre-update modules in memory. Restart it when the
+    hermes-agent commit has moved."""
+    rev = _hermes_rev()
+    if not rev or not _port_open(DASH):
+        return
+    try:
+        prev = DASH_REV_FILE.read_text().strip() if DASH_REV_FILE.exists() else None
+    except OSError:
+        prev = None
+    if prev == rev:
+        return
+    try:
+        out = subprocess.run(["lsof", f"-tiTCP:{DASH[1]}", "-sTCP:LISTEN"],
+                             capture_output=True, text=True, timeout=5).stdout.split()
+        for pid in out:
+            if pid.isdigit():
+                os.kill(int(pid), 15)
+        if out:
+            time.sleep(2)
+            _start_dashboard(rev)
+            log.warning("juggle-bridge: restarted stale dashboard for hermes rev %s", rev[:8])
+    except Exception:
+        log.exception("juggle-bridge: failed to restart stale dashboard")
+
+
 def _dashboard_loop():
+    _restart_stale_dashboard()
     misses = 0
     while True:
         misses = 0 if _port_open(DASH) else misses + 1
         if misses >= 2:
-            env = {k: v for k, v in os.environ.items() if k != "_HERMES_GATEWAY"}
-            (HOME / "logs").mkdir(parents=True, exist_ok=True)
-            out = open(HOME / "logs" / "juggle-dashboard.log", "ab")
-            subprocess.Popen([HERMES_BIN, "dashboard", "--no-open"], env=env,
-                             stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                             start_new_session=True, close_fds=True)
+            _start_dashboard(_hermes_rev())
             log.warning("juggle-bridge: dashboard was down, started it")
             misses = -6  # give it ~90 s to come up before trying again
         time.sleep(15)
